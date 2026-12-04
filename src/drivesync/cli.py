@@ -12,10 +12,16 @@ from drivesync import __version__
 from drivesync.config import Config, default_config_path
 from drivesync.drives import DEFAULT_VOLUMES_DIR, UuidLookup, discover_drives, macos_volume_uuid
 from drivesync.mapping import FolderMap, StartupError, startup
+from drivesync.catalog import Catalog
+from drivesync.plan import CHECKSUM, QUICK, Plan
+from drivesync.run import Paused, compute_hashes, estimate_checksum, make_plans, scan
 
 EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_STARTUP = 2
+EXIT_PAUSED = 130
+
+DETAIL_LIMIT = 10
 
 
 def human_bytes(n: int) -> str:
@@ -84,6 +90,134 @@ def cmd_status(args: argparse.Namespace, uuid_lookup: UuidLookup, out: TextIO, e
     return EXIT_OK
 
 
+def human_duration(seconds: float) -> str:
+    if seconds < 1:
+        return "under a second"
+    if seconds < 60:
+        return f"about {max(1, round(seconds))} s"
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"about {minutes} min"
+    return f"about {minutes // 60} h {minutes % 60:02d} min"
+
+
+def ask_mode(scanned, est, primary_name: str, out: TextIO, inp: TextIO) -> str:
+    total = est.total_bytes()
+    speeds = ", ".join(
+        f"{name} {human_bytes(int(v))}/s" for name, v in est.speeds.items() if v
+    )
+    out.write("\nHow should files be compared?\n")
+    out.write(
+        f"  1) Quick (size and date)   no extra time (the scan just took {human_duration(scanned.seconds).replace('about ', '')})\n"
+    )
+    if total:
+        out.write(
+            f"  2) Checksum                reads {human_bytes(total)}, {human_duration(est.seconds(primary_name))}"
+            + (f" ({speeds})" if speeds else "")
+            + (" (assuming 100 MB/s where speed could not be measured)" if est.assumed(primary_name) else "")
+            + "\n"
+        )
+    else:
+        out.write("  2) Checksum                no extra time; all checksums are cached\n")
+    out.write("Choose 1 or 2 [1]: ")
+    out.flush()
+    answer = inp.readline().strip()
+    return CHECKSUM if answer == "2" else QUICK
+
+
+def print_plan(plan: Plan, details: bool, out: TextIO) -> None:
+    out.write(f"\nBackup {plan.backup_name}  ({plan.mode} mode, dry run: nothing was changed)\n")
+    labels = [
+        ("copy", "Copy (new on the primary)"),
+        ("update", "Update (changed on the primary)"),
+        ("move", "Move (renamed or moved on the primary)"),
+        ("trash", "Move to trash (deleted from the primary)"),
+        ("conflict", "Conflicts (left alone)"),
+    ]
+    width = max(len(l) for _, l in labels)
+    for kind, label in labels:
+        acts = plan.of(kind)
+        size = sum(a.size for a in acts)
+        size_txt = f"  {human_bytes(size)}" if kind in ("copy", "update", "trash") and acts else ""
+        noun = "file " if len(acts) == 1 else "files"
+        out.write(f"  {label.ljust(width)}  {len(acts):>7} {noun}{size_txt}\n")
+    if not plan.actions:
+        out.write("  Already in sync.\n")
+        return
+    out.write(
+        f"  Space: {human_bytes(plan.free_bytes)} free, sync needs {human_bytes(plan.bytes_needed)}"
+        + ("" if plan.fits else "  NOT ENOUGH SPACE")
+        + "\n"
+    )
+    if plan.mass_change:
+        out.write(
+            "  Warning: this would update or trash more than 10% of the files on this backup."
+            " Check the right drives are connected.\n"
+        )
+    for kind, label in labels:
+        acts = plan.of(kind)
+        if not acts:
+            continue
+        out.write(f"\n  {label}:\n")
+        shown = acts if details else acts[:DETAIL_LIMIT]
+        for a in shown:
+            if kind == "move":
+                out.write(f"    {a.from_path} -> {a.backup_path}\n")
+            elif kind == "conflict":
+                out.write(f"    {a.backup_path}  ({a.reason})\n")
+            else:
+                out.write(f"    {a.backup_path}\n")
+        if len(acts) > len(shown):
+            out.write(f"    ... and {len(acts) - len(shown)} more (use --details to list all)\n")
+
+
+def cmd_plan(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO) -> int:
+    cfg = Config.load(args.config)
+    drives = discover_drives(args.volumes_dir, uuid_lookup)
+    try:
+        fmap = startup(drives, cfg.primary_uuid)
+    except StartupError as e:
+        err.write(f"Cannot continue: {e}\n")
+        return EXIT_STARTUP
+
+    in_use = [d for d in fmap.backups if any(bf.drive is d for w in fmap.copies.values() for bf in w)]
+    if args.backups:
+        wanted = {n.casefold() for n in args.backups}
+        unknown = wanted - {d.name.casefold() for d in fmap.backups}
+        if unknown:
+            err.write("Not a connected backup: " + ", ".join(sorted(unknown)) + "\n")
+            return EXIT_USAGE
+        in_use = [d for d in in_use if d.name.casefold() in wanted]
+    if not in_use:
+        err.write("No connected backup shares a root folder with the primary; nothing to plan.\n")
+        return EXIT_OK
+
+    catalog = Catalog(args.catalog)
+    try:
+        scanned = scan(catalog, fmap, in_use, progress=lambda m: err.write(m + "\n"))
+        mode = args.mode
+        if mode is None:
+            if inp.isatty():
+                est = estimate_checksum(scanned)
+                mode = ask_mode(scanned, est, fmap.primary.name, out, inp)
+            else:
+                mode = QUICK
+        if mode == CHECKSUM:
+            est = estimate_checksum(scanned, measure=False)
+            total = est.total_bytes()
+            if total:
+                err.write(f"Computing checksums for {human_bytes(total)} (Ctrl-C pauses; progress is kept)\n")
+                compute_hashes(catalog, scanned, est)
+        for plan in make_plans(scanned, mode):
+            print_plan(plan, args.details, out)
+    except (Paused, KeyboardInterrupt):
+        err.write("\nPaused. Checksums finished so far are saved; run the same command to resume.\n")
+        return EXIT_PAUSED
+    finally:
+        catalog.close()
+    return EXIT_OK
+
+
 def cmd_set_primary(args: argparse.Namespace, uuid_lookup: UuidLookup, out: TextIO, err: TextIO) -> int:
     target = Path(args.path)
     drives = discover_drives(args.volumes_dir, uuid_lookup)
@@ -121,11 +255,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path(os.environ.get("DRIVESYNC_VOLUMES_DIR", DEFAULT_VOLUMES_DIR)),
         help=argparse.SUPPRESS,
     )
+    parser.add_argument("--catalog", type=Path, default=None, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser(
         "status",
         help="Check the connected drives and show which root folders are on which backups (read-only).",
     )
+    pp = sub.add_parser(
+        "plan",
+        help="Dry run: show what a sync would copy, update, move or trash on each backup.",
+    )
+    pp.add_argument("backups", nargs="*", help="Backup drive names (default: every connected backup)")
+    pp.add_argument("--mode", choices=[QUICK, CHECKSUM], help="Skip the question and use this mode")
+    pp.add_argument("--details", action="store_true", help="List every file, not just the first few")
     sp = sub.add_parser("set-primary", help="Remember which connected drive is the primary.")
     sp.add_argument("path", help="The primary drive, for example /Volumes/Main")
     return parser
@@ -136,8 +278,13 @@ def main(
     uuid_lookup: UuidLookup = macos_volume_uuid,
     out: TextIO = sys.stdout,
     err: TextIO = sys.stderr,
+    inp: TextIO = sys.stdin,
 ) -> int:
     args = build_parser().parse_args(argv)
+    if args.catalog is None:
+        args.catalog = args.config.parent / "catalog.db"
+    if args.command == "plan":
+        return cmd_plan(args, uuid_lookup, out, err, inp)
     if args.command == "set-primary":
         return cmd_set_primary(args, uuid_lookup, out, err)
     return cmd_status(args, uuid_lookup, out, err)
