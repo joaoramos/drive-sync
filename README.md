@@ -15,8 +15,19 @@ also reread a backup to find files that have silently gone bad.
 
 ## Install
 
+Needs Python 3.9 or newer; the `python3` that comes with Apple's Command Line Tools works.
+Editable installs need pip 21.3 or newer, so update pip first:
+
 ```sh
+python3 -m pip install --user --upgrade pip
 python3 -m pip install --user -e .
+```
+
+The `drivesync` command lands in `~/Library/Python/3.9/bin`, which is not on the PATH by
+default. Either run it as `python3 -m drivesync ...`, or add that folder to your PATH:
+
+```sh
+echo 'export PATH="$HOME/Library/Python/3.9/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
 
 ## Use
