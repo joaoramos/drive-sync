@@ -131,5 +131,11 @@ class Catalog:
             ),
         )
 
+    def mark_deleted(self, drive_uuid: str, key: str) -> None:
+        self.db.execute(
+            "UPDATE files SET deleted_at = ? WHERE drive_uuid = ? AND key = ?",
+            (now_iso(), drive_uuid, key),
+        )
+
     def commit(self) -> None:
         self.db.commit()

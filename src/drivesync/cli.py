@@ -17,7 +17,7 @@ from drivesync.mapping import FolderMap, StartupError, startup
 from drivesync.catalog import Catalog
 from drivesync.plan import CHECKSUM, QUICK, Plan
 from drivesync.run import Paused, compute_hashes, estimate_checksum, make_plans, scan
-from drivesync.apply import APPLIED_KINDS, DriveGone, Progress, apply_plan
+from drivesync.apply import APPLIED_KINDS, TRASH_DAYS, DriveGone, ExpiredTrash, Progress, apply_plan, expired_trash
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -232,13 +232,23 @@ def prepare(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO
     return Prepared(catalog, scanned, mode, plans)
 
 
+def print_expired(expired: ExpiredTrash, out: TextIO) -> None:
+    if expired.files or expired.folders:
+        out.write(
+            f"  Trash older than {TRASH_DAYS} days to empty: {expired.files} files, {human_bytes(expired.bytes)}"
+            " (deleted for good)\n"
+        )
+
+
 def cmd_plan(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO) -> int:
     prep = prepare(args, uuid_lookup, out, err, inp)
     if isinstance(prep, int):
         return prep
+    drives = {d.name: d for d in prep.scanned.backups}
     try:
         for plan in prep.plans:
             print_plan(plan, args.details, out)
+            print_expired(expired_trash(drives[plan.backup_name]), out)
     finally:
         prep.catalog.close()
     return EXIT_OK
@@ -282,14 +292,12 @@ def cmd_sync(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
         for plan in prep.plans:
             print_plan(plan, args.details, out, dry_run=False)
             todo = [a for a in plan.actions if a.kind in APPLIED_KINDS]
-            if plan.of("move") or plan.of("trash"):
-                out.write(
-                    "\n  Note: moves and trash are listed but not carried out yet; this version only copies and updates.\n"
-                )
-            if not todo:
-                out.write("  Nothing to copy or update on this backup.\n")
+            expired = expired_trash(drives[plan.backup_name])
+            print_expired(expired, out)
+            if not todo and not expired.folders:
+                out.write("  Nothing to change on this backup.\n")
                 continue
-            if not plan.fits:
+            if todo and not plan.fits:
                 out.write(f"  Skipping {plan.backup_name}: not enough free space.\n")
                 code = EXIT_USAGE
                 continue
@@ -301,9 +309,18 @@ def cmd_sync(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
                     out.write(f"  Skipped {plan.backup_name}. Use --allow-mass-change if this is expected.\n")
                     code = EXIT_USAGE
                     continue
+            parts = []
+            counts = {k: len(plan.of(k)) for k in ("copy", "update", "move", "trash")}
+            if counts["copy"] or counts["update"]:
+                parts.append(f"copy or update {counts['copy'] + counts['update']} ({human_bytes(plan.bytes_needed)})")
+            if counts["move"]:
+                parts.append(f"move {counts['move']}")
+            if counts["trash"]:
+                parts.append(f"send {counts['trash']} to trash")
+            if expired.folders:
+                parts.append(f"empty {expired.files} files from old trash")
             if not args.yes and not confirm(
-                f"\nCopy and update {len(todo)} files ({human_bytes(plan.bytes_needed)}) on"
-                f" {plan.backup_name}? [y/N] ",
+                f"\nOn {plan.backup_name}: " + ", ".join(parts) + ". Go ahead? [y/N] ",
                 out, inp,
             ):
                 out.write(f"  Skipped {plan.backup_name}. Nothing was changed.\n")
@@ -311,7 +328,9 @@ def cmd_sync(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
 
             err.write(f"Writing to {plan.backup_name} (Ctrl-C pauses; finished files are kept)\n")
             try:
-                result = apply_plan(prep.catalog, prep.scanned, drives[plan.backup_name], plan, progress_printer(err))
+                result = apply_plan(
+                    prep.catalog, prep.scanned, drives[plan.backup_name], plan, progress_printer(err), purge=expired
+                )
             except Paused as p:
                 done = p.args[0].done if p.args else 0
                 err.write(
@@ -328,7 +347,10 @@ def cmd_sync(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
                 err.write("\n")
             out.write(
                 f"\n{plan.backup_name}: copied {result.copied}, updated {result.updated}"
-                f" ({human_bytes(result.bytes_written)}), every copy verified by checksum.\n"
+                f" ({human_bytes(result.bytes_written)}, every copy verified by checksum),"
+                f" moved {result.moved}, sent {result.trashed} to trash"
+                + (f", emptied {result.purged_files} old trash files ({human_bytes(result.purged_bytes)})" if result.purged_files else "")
+                + ".\n"
             )
             if result.skipped:
                 code = EXIT_USAGE

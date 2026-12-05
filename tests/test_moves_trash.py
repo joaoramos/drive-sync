@@ -1,0 +1,163 @@
+import io
+import os
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+
+from drivesync.apply import TRASH_DIR, expired_trash, purge_trash
+from drivesync.cli import EXIT_OK, main
+from drivesync.drives import Drive
+
+T0 = 1_700_000_000
+
+
+def fake_uuid(path: Path):
+    return f"uuid-{path.name}"
+
+
+def put(root: Path, rel: str, content: str = "data", mtime: int = T0) -> Path:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content)
+    os.utime(p, (mtime, mtime))
+    return p
+
+
+@pytest.fixture
+def env(tmp_path):
+    volumes = tmp_path / "Volumes"
+    primary = volumes / "Main"
+    backup = volumes / "Old"
+    primary.mkdir(parents=True)
+    backup.mkdir()
+    # A backup holds the root folders that exist on it.
+    (backup / "Photos").mkdir()
+    (backup / "Docs").mkdir()
+    base = ["--volumes-dir", str(volumes), "--config", str(tmp_path / "config.json")]
+    main(base + ["set-primary", str(primary)], uuid_lookup=fake_uuid, out=io.StringIO())
+    return base, primary, backup
+
+
+def sync(base, *argv):
+    out, err = io.StringIO(), io.StringIO()
+    code = main(base + ["sync", "--yes", *argv], uuid_lookup=fake_uuid, out=out, err=err, inp=io.StringIO())
+    return code, out.getvalue()
+
+
+def trash_today(backup: Path) -> Path:
+    return backup / TRASH_DIR / date.today().isoformat()
+
+
+def test_deleted_on_primary_goes_to_trash(env):
+    base, primary, backup = env
+    put(primary, "Photos/keep.jpg", "k")
+    gone = put(primary, "Photos/2019/old.jpg", "old photo")
+    sync(base)  # first run copies both and records history
+    assert (backup / "Photos/2019/old.jpg").exists()
+
+    gone.unlink()
+    code, out = sync(base)
+    assert code == EXIT_OK, out
+    assert "sent 1 to trash" in out
+    assert not (backup / "Photos/2019/old.jpg").exists()
+    assert not (backup / "Photos/2019").exists()  # empty folder removed
+    assert (trash_today(backup) / "Photos/2019/old.jpg").read_text() == "old photo"
+    assert (backup / "Photos/keep.jpg").exists()
+
+    code, out = sync(base)
+    assert "Nothing to change" in out
+
+
+def test_trash_keeps_both_when_same_name_twice(env):
+    base, primary, backup = env
+    p = put(primary, "Docs/a.txt", "first")
+    sync(base)
+    p.unlink()
+    sync(base)
+    put(primary, "Docs/a.txt", "second", mtime=T0 + 50)
+    sync(base)
+    (primary / "Docs/a.txt").unlink()
+    sync(base)
+    names = sorted(f.name for f in (trash_today(backup) / "Docs").iterdir())
+    assert names == ["a (2).txt", "a.txt"]
+
+
+def test_move_on_primary_moves_on_backup(env):
+    base, primary, backup = env
+    put(primary, "Photos/trip.jpg", "same bytes")
+    sync(base)
+    (primary / "Photos/2024").mkdir()
+    os.rename(primary / "Photos/trip.jpg", primary / "Photos/2024/trip.jpg")
+
+    code, out = sync(base)
+    assert "moved 1" in out and "copied 0" in out
+    assert (backup / "Photos/2024/trip.jpg").read_text() == "same bytes"
+    assert not (backup / "Photos/trip.jpg").exists()
+    assert not trash_today(backup).exists()
+
+
+def test_rename_detected_in_checksum_mode(env):
+    base, primary, backup = env
+    put(primary, "Photos/IMG_1.jpg", "same bytes")
+    sync(base)
+    os.rename(primary / "Photos/IMG_1.jpg", primary / "Photos/beach.jpg")
+    code, out = sync(base, "--mode", "checksum")
+    assert "moved 1" in out
+    assert (backup / "Photos/beach.jpg").exists()
+    assert not (backup / "Photos/IMG_1.jpg").exists()
+
+
+def test_backup_only_files_are_never_trashed(env):
+    base, primary, backup = env
+    put(primary, "Photos/a.jpg", "a")
+    put(backup, "Photos/mine.jpg", "only on backup")
+    sync(base)
+    sync(base)
+    assert (backup / "Photos/mine.jpg").exists()
+    assert not trash_today(backup).exists()
+
+
+def test_expired_trash_is_emptied(env):
+    base, primary, backup = env
+    old_day = (date.today() - timedelta(days=91)).isoformat()
+    recent_day = (date.today() - timedelta(days=89)).isoformat()
+    put(backup, f"{TRASH_DIR}/{old_day}/Photos/x.jpg", "x" * 100)
+    put(backup, f"{TRASH_DIR}/{recent_day}/Photos/y.jpg", "y")
+    put(backup, f"{TRASH_DIR}/not-a-date/z.jpg", "z")
+    put(primary, "Photos/a.jpg")
+
+    out = io.StringIO()
+    main(base + ["plan"], uuid_lookup=fake_uuid, out=out, err=io.StringIO(), inp=io.StringIO())
+    assert "Trash older than 90 days to empty: 1 files, 100 B" in out.getvalue()
+    assert (backup / TRASH_DIR / old_day).exists()  # plan changes nothing
+
+    code, text = sync(base)
+    assert "emptied 1 old trash files" in text
+    assert not (backup / TRASH_DIR / old_day).exists()
+    assert (backup / TRASH_DIR / recent_day / "Photos/y.jpg").exists()
+    assert (backup / TRASH_DIR / "not-a-date/z.jpg").exists()
+
+
+def test_purge_refuses_paths_outside_trash(tmp_path):
+    drive = Drive("Old", tmp_path, "u", 0, 0)
+    elsewhere = tmp_path / "Photos"
+    elsewhere.mkdir()
+    exp = expired_trash(drive)
+    exp.folders.append(elsewhere)
+    with pytest.raises(RuntimeError):
+        purge_trash(drive, exp)
+    assert elsewhere.exists()
+
+
+def test_primary_never_changes(env):
+    base, primary, backup = env
+    put(primary, "Photos/a.jpg", "a")
+    put(primary, "Photos/b.jpg", "b")
+    sync(base)
+    (primary / "Photos/b.jpg").unlink()
+    before = sorted((p.relative_to(primary), p.stat().st_mtime_ns) for p in primary.rglob("*"))
+    sync(base)
+    after = sorted((p.relative_to(primary), p.stat().st_mtime_ns) for p in primary.rglob("*"))
+    assert before == after
+    assert not (primary / ".drivesync").exists()

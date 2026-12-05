@@ -10,8 +10,14 @@ never leaves a half-written file where a good one should be:
 4. Give it the primary file's modified date, then rename it into place. A
    rename on the same drive is all-or-nothing.
 
-The primary is only ever read. Moves and deletions (trash) are listed in the
-plan but are not carried out yet.
+Moves are a rename on the backup. Files deleted from the primary are moved
+into `.drivesync/trash/<date>/` on the backup, keeping their folder layout, and
+that day's folder is removed once it is older than the retention period.
+
+The primary is only ever read.
+
+Order within a run: moves, then copies and updates, then trash, so a pause
+part-way never removes a backup copy before the new data is in place.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from __future__ import annotations
 import os
 import shutil
 import uuid
+from datetime import date, timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -31,7 +38,10 @@ from drivesync.scan import hash_file, path_key, _open_uncached, CHUNK
 
 WORK_DIR = ".drivesync"
 TMP_DIR = f"{WORK_DIR}/tmp"
-APPLIED_KINDS = ("copy", "update")
+TRASH_DIR = f"{WORK_DIR}/trash"
+TRASH_DAYS = 90
+APPLIED_KINDS = ("move", "copy", "update", "trash")
+KIND_ORDER = {"move": 0, "copy": 1, "update": 1, "trash": 2}
 
 
 class DriveGone(Exception):
@@ -56,12 +66,82 @@ class ApplyResult:
     backup_name: str
     copied: int = 0
     updated: int = 0
+    moved: int = 0
+    trashed: int = 0
+    purged_files: int = 0
+    purged_bytes: int = 0
     bytes_written: int = 0
     skipped: List[Tuple[str, str]] = field(default_factory=list)  # (path, reason)
 
     @property
     def done(self) -> int:
-        return self.copied + self.updated
+        return self.copied + self.updated + self.moved + self.trashed
+
+
+@dataclass
+class ExpiredTrash:
+    folders: List[Path]
+    files: int
+    bytes: int
+
+
+def expired_trash(backup: Drive, days: int = TRASH_DAYS, today: Optional[date] = None) -> ExpiredTrash:
+    """Trash day-folders on a backup that are older than `days`."""
+    today = today or date.today()
+    cutoff = today - timedelta(days=days)
+    root = backup.path / TRASH_DIR
+    out = ExpiredTrash([], 0, 0)
+    if not root.is_dir():
+        return out
+    for d in sorted(root.iterdir()):
+        try:
+            day = date.fromisoformat(d.name)
+        except ValueError:
+            continue  # not a folder this tool made; leave it alone
+        if not d.is_dir() or d.is_symlink() or day >= cutoff:
+            continue
+        out.folders.append(d)
+        for f in d.rglob("*"):
+            if f.is_file() and not f.is_symlink():
+                out.files += 1
+                out.bytes += f.stat().st_size
+    return out
+
+
+def purge_trash(backup: Drive, expired: ExpiredTrash) -> None:
+    trash_root = (backup.path / TRASH_DIR).resolve()
+    for d in expired.folders:
+        if d.resolve().parent != trash_root:  # only ever inside this backup's trash
+            raise RuntimeError(f"Refusing to delete {d}")
+        shutil.rmtree(d)
+
+
+def _prune_empty_dirs(backup_root: Path, rel_path: str) -> None:
+    """Remove folders left empty by a move or trash, stopping at the root folder."""
+    parts = rel_path.split("/")[:-1]
+    while len(parts) > 1:
+        d = backup_root.joinpath(*parts)
+        try:
+            leftovers = [e for e in os.listdir(d) if e not in (".DS_Store",)]
+            if leftovers:
+                return
+            ds = d / ".DS_Store"
+            if ds.exists():
+                ds.unlink()
+            os.rmdir(d)
+        except OSError:
+            return
+        parts.pop()
+
+
+def _free_trash_path(backup_root: Path, day: date, rel_path: str) -> Path:
+    dst = backup_root / TRASH_DIR / day.isoformat() / rel_path
+    n = 2
+    while os.path.lexists(dst):
+        base = backup_root / TRASH_DIR / day.isoformat() / rel_path
+        dst = base.with_name(f"{base.stem} ({n}){base.suffix}")
+        n += 1
+    return dst
 
 
 def _clean_tmp(backup: Drive) -> Path:
@@ -131,7 +211,10 @@ def apply_plan(
     backup: Drive,
     plan: Plan,
     on_progress: Optional[Callable[[Progress], None]] = None,
+    purge: Optional[ExpiredTrash] = None,
+    today: Optional[date] = None,
 ) -> ApplyResult:
+    today = today or date.today()
     primary = scanned.fmap.primary
     if backup.path.resolve() == primary.path.resolve() or (backup.uuid and backup.uuid == primary.uuid):
         raise RuntimeError("Refusing to write to the primary drive.")
@@ -144,13 +227,16 @@ def apply_plan(
             if r.deleted_at is None:
                 primary_rows[r.rel_path] = r
     backup_rows: Dict[str, FileRow] = {}
+    folder_names = {side.backup_name: side.primary_name for side in scanned.sides[backup.name]}
     for side in scanned.sides[backup.name]:
         for r in side.backup.values():
             backup_rows[r.rel_path] = r
 
-    actions: List[Action] = [a for a in plan.actions if a.kind in APPLIED_KINDS]
+    actions: List[Action] = sorted(
+        (a for a in plan.actions if a.kind in APPLIED_KINDS), key=lambda a: KIND_ORDER[a.kind]
+    )
     result = ApplyResult(backup_name=backup.name)
-    total_bytes = sum(a.size for a in actions)
+    total_bytes = sum(a.size for a in actions if a.kind in ("copy", "update"))
     done_bytes = 0
 
     def tick(n: int, current: str) -> None:
@@ -164,6 +250,11 @@ def apply_plan(
         for a in actions:
             if not backup.path.exists() or not primary.path.exists():
                 raise DriveGone()
+            if a.kind in ("move", "trash"):
+                _move_or_trash(a, catalog, primary, backup, primary_rows, backup_rows, folder_names, result, today)
+                if on_progress:
+                    on_progress(Progress(result.done, len(actions), done_bytes, total_bytes, a.backup_path))
+                continue
             src = primary.path / a.primary_path
             dst = backup.path / a.backup_path
             p_row = primary_rows.get(a.primary_path)
@@ -220,7 +311,71 @@ def apply_plan(
                 result.copied += 1
             else:
                 result.updated += 1
+        if purge and purge.folders:
+            purge_trash(backup, purge)
+            result.purged_files, result.purged_bytes = purge.files, purge.bytes
     except KeyboardInterrupt:
         catalog.commit()
         raise Paused(result)
     return result
+
+
+def _move_or_trash(a, catalog, primary, backup, primary_rows, backup_rows, folder_names, result, today) -> None:
+    src_rel = a.from_path if a.kind == "move" else a.backup_path
+    src = backup.path / src_rel
+    b_row = backup_rows.get(src_rel)
+    try:
+        st = os.stat(src)
+    except FileNotFoundError:
+        st = None
+    if b_row is None or st is None or (st.st_size, st.st_mtime_ns) != (b_row.size, b_row.mtime_ns):
+        result.skipped.append((src_rel, "changed on the backup after the scan"))
+        return
+
+    if a.kind == "move":
+        # The primary must still have the file at its new place, unchanged.
+        p_row = primary_rows.get(a.primary_path)
+        try:
+            p_st = os.stat(primary.path / a.primary_path)
+        except FileNotFoundError:
+            p_st = None
+        if p_row is None or p_st is None or (p_st.st_size, p_st.st_mtime_ns) != (p_row.size, p_row.mtime_ns):
+            result.skipped.append((src_rel, "changed on the primary after the scan; run again"))
+            return
+        dst = backup.path / a.backup_path
+        if os.path.lexists(dst):
+            result.skipped.append((src_rel, f"{a.backup_path} already exists on the backup"))
+            return
+        new_rel = a.backup_path
+    else:
+        # Never trash a file the primary has again (for example, restored since the scan).
+        top, _, rest = a.backup_path.partition("/")
+        p_top = folder_names.get(top, top)
+        if os.path.lexists(primary.path / p_top / rest):
+            result.skipped.append((src_rel, "back on the primary since the scan; run again"))
+            return
+        dst = _free_trash_path(backup.path, today, a.backup_path)
+        new_rel = None
+
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, dst)
+    except OSError as e:
+        if not backup.path.exists():
+            raise DriveGone() from e
+        result.skipped.append((src_rel, e.strerror or str(e)))
+        return
+
+    catalog.mark_deleted(backup.uuid, b_row.key)
+    if new_rel is not None:
+        n_st = os.stat(dst)
+        catalog.record_file(
+            backup.uuid,
+            FileRow(key=path_key(new_rel), rel_path=new_rel, size=n_st.st_size, mtime_ns=n_st.st_mtime_ns),
+            b_row.hash if (b_row.hash_size, b_row.hash_mtime_ns) == (n_st.st_size, n_st.st_mtime_ns) else None,
+        )
+        result.moved += 1
+    else:
+        result.trashed += 1
+    catalog.commit()
+    _prune_empty_dirs(backup.path, src_rel)

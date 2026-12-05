@@ -75,7 +75,7 @@ def test_copies_and_updates_with_dates_kept(env):
 
     # A second run finds nothing to do.
     code, out, _ = sync(base)
-    assert "Nothing to copy or update" in out
+    assert "Nothing to change on this backup" in out
 
 
 def test_answering_no_changes_nothing(env):
