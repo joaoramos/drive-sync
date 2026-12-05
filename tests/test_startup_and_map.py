@@ -132,3 +132,14 @@ def test_cli_set_primary_rejects_unknown_path(volumes, tmp_path):
     code, _, err = run(volumes, tmp_path, "set-primary", str(volumes / "Nope"))
     assert code == EXIT_USAGE
     assert "is not a connected drive" in err
+
+
+def test_system_volumes_are_not_drives(volumes):
+    make_drive(volumes, "Main", ["Photos"])
+    make_drive(volumes, "Old1", ["Photos"])
+    make_drive(volumes, "Recovery", ["staging"])
+    from drivesync.drives import macos_is_system_volume
+
+    names = [d.name for d in discover_drives(volumes, fake_uuid, is_system=lambda p: p.name == "Recovery")]
+    assert names == ["Main", "Old1"]
+    assert macos_is_system_volume(volumes / "Recovery") is True
