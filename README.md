@@ -8,9 +8,9 @@ Runs on macOS. The primary drive is never written to.
 
 ## Status
 
-Milestone 3. The tool checks the connected drives, maps root folders, keeps a file index, shows
-a dry-run plan, and copies new and changed files to backups. Moves and deletions (trash) are
-shown in the plan but not carried out yet.
+Milestone 4. The tool checks the connected drives, maps root folders, keeps a file index, shows
+a dry-run plan, and syncs backups: it copies new and changed files, moves renamed or moved files,
+and sends files deleted from the primary to a trash folder that is emptied after 90 days.
 
 ## Install
 
@@ -78,8 +78,17 @@ drivesync sync Old2TB       # one backup
 ```
 
 `sync` scans, asks quick or checksum like `plan`, then shows each backup's plan and asks
-before writing. It copies files that are new on the primary and updates files that changed.
-Conflicts are never touched. Each file is copied the same way:
+before writing. In this order, it:
+
+1. Moves files that were moved or renamed on the primary (a rename on the backup, no copying).
+2. Copies files that are new on the primary and updates files that changed.
+3. Moves files deleted from the primary into `.drivesync/trash/<date>/` on the backup, keeping
+   their folder layout. Folders left empty are removed.
+4. Empties trash folders older than 90 days. This is the only permanent deletion, and the plan
+   shows it before you confirm.
+
+Conflicts and files that only ever existed on a backup are never touched. A file is only sent to
+trash if the tool saw it on the primary before. Each file is copied the same way:
 
 1. It is written to `.drivesync/tmp/` on the backup.
 2. The tool checks the primary file did not change during the copy.
