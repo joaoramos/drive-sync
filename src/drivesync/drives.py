@@ -29,8 +29,11 @@ class Drive:
 UuidLookup = Callable[[Path], Optional[str]]
 
 
-def macos_volume_uuid(path: Path) -> Optional[str]:
-    """Return the volume UUID for a mounted volume, using `diskutil`."""
+# Volumes macOS mounts on its own; never backup drives.
+SYSTEM_VOLUME_NAMES = {"Recovery", "Preboot", "VM", "Update", "xarts", "iSCPreboot", "Hardware"}
+
+
+def _diskutil_info(path: Path) -> dict:
     try:
         out = subprocess.run(
             ["diskutil", "info", "-plist", str(path)],
@@ -39,19 +42,34 @@ def macos_volume_uuid(path: Path) -> Optional[str]:
             timeout=15,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return None
+        return {}
     try:
-        info = plistlib.loads(out)
+        return plistlib.loads(out)
     except Exception:
-        return None
-    uuid = info.get("VolumeUUID")
+        return {}
+
+
+def macos_volume_uuid(path: Path) -> Optional[str]:
+    """Return the volume UUID for a mounted volume, using `diskutil`."""
+    uuid = _diskutil_info(path).get("VolumeUUID")
     return str(uuid) if uuid else None
+
+
+def macos_is_system_volume(path: Path) -> bool:
+    """True for volumes on the Mac's internal disk (Recovery and the like).
+
+    Backup drives are external, so anything on the internal disk is left out.
+    """
+    if path.name in SYSTEM_VOLUME_NAMES:
+        return True
+    return _diskutil_info(path).get("Internal") is True
 
 
 def discover_drives(
     volumes_dir: Path = DEFAULT_VOLUMES_DIR,
     uuid_lookup: UuidLookup = macos_volume_uuid,
     require_mount_point: Optional[bool] = None,
+    is_system: Optional[Callable[[Path], bool]] = None,
 ) -> List[Drive]:
     """List the drives mounted under `volumes_dir`.
 
@@ -62,6 +80,8 @@ def discover_drives(
     """
     if require_mount_point is None:
         require_mount_point = Path(volumes_dir) == DEFAULT_VOLUMES_DIR
+    if is_system is None and Path(volumes_dir) == DEFAULT_VOLUMES_DIR:
+        is_system = macos_is_system_volume
     drives: List[Drive] = []
     if not Path(volumes_dir).is_dir():
         return drives
@@ -71,6 +91,8 @@ def discover_drives(
         if entry.is_symlink() or not entry.is_dir():
             continue
         if require_mount_point and not os.path.ismount(entry):
+            continue
+        if is_system is not None and is_system(entry):
             continue
         try:
             usage = shutil.disk_usage(entry)
