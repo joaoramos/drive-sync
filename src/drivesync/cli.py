@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import time
+from dataclasses import dataclass
 import os
 import sys
 from pathlib import Path
@@ -15,6 +17,7 @@ from drivesync.mapping import FolderMap, StartupError, startup
 from drivesync.catalog import Catalog
 from drivesync.plan import CHECKSUM, QUICK, Plan
 from drivesync.run import Paused, compute_hashes, estimate_checksum, make_plans, scan
+from drivesync.apply import APPLIED_KINDS, DriveGone, Progress, apply_plan
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -125,8 +128,9 @@ def ask_mode(scanned, est, primary_name: str, out: TextIO, inp: TextIO) -> str:
     return CHECKSUM if answer == "2" else QUICK
 
 
-def print_plan(plan: Plan, details: bool, out: TextIO) -> None:
-    out.write(f"\nBackup {plan.backup_name}  ({plan.mode} mode, dry run: nothing was changed)\n")
+def print_plan(plan: Plan, details: bool, out: TextIO, dry_run: bool = True) -> None:
+    note = ", dry run: nothing was changed" if dry_run else ""
+    out.write(f"\nBackup {plan.backup_name}  ({plan.mode} mode{note})\n")
     labels = [
         ("copy", "Copy (new on the primary)"),
         ("update", "Update (changed on the primary)"),
@@ -171,7 +175,16 @@ def print_plan(plan: Plan, details: bool, out: TextIO) -> None:
             out.write(f"    ... and {len(acts) - len(shown)} more (use --details to list all)\n")
 
 
-def cmd_plan(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO) -> int:
+@dataclass
+class Prepared:
+    catalog: Catalog
+    scanned: object
+    mode: str
+    plans: List[Plan]
+
+
+def prepare(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO):
+    """Startup check, scan, mode question and plans. Returns Prepared or an exit code."""
     cfg = Config.load(args.config)
     drives = discover_drives(args.volumes_dir, uuid_lookup)
     try:
@@ -189,7 +202,7 @@ def cmd_plan(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
             return EXIT_USAGE
         in_use = [d for d in in_use if d.name.casefold() in wanted]
     if not in_use:
-        err.write("No connected backup shares a root folder with the primary; nothing to plan.\n")
+        err.write("No connected backup shares a root folder with the primary; nothing to do.\n")
         return EXIT_OK
 
     catalog = Catalog(args.catalog)
@@ -208,14 +221,125 @@ def cmd_plan(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
             if total:
                 err.write(f"Computing checksums for {human_bytes(total)} (Ctrl-C pauses; progress is kept)\n")
                 compute_hashes(catalog, scanned, est)
-        for plan in make_plans(scanned, mode):
-            print_plan(plan, args.details, out)
+        plans = make_plans(scanned, mode)
     except (Paused, KeyboardInterrupt):
+        catalog.close()
         err.write("\nPaused. Checksums finished so far are saved; run the same command to resume.\n")
         return EXIT_PAUSED
-    finally:
+    except BaseException:
         catalog.close()
+        raise
+    return Prepared(catalog, scanned, mode, plans)
+
+
+def cmd_plan(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO) -> int:
+    prep = prepare(args, uuid_lookup, out, err, inp)
+    if isinstance(prep, int):
+        return prep
+    try:
+        for plan in prep.plans:
+            print_plan(plan, args.details, out)
+    finally:
+        prep.catalog.close()
     return EXIT_OK
+
+
+def confirm(question: str, out: TextIO, inp: TextIO, expect: str = "y") -> bool:
+    out.write(question)
+    out.flush()
+    return inp.readline().strip().lower() == expect
+
+
+def progress_printer(err: TextIO):
+    tty = err.isatty()
+    last = [0.0]
+
+    def show(p: Progress) -> None:
+        now = time.monotonic()
+        if now - last[0] < (0.5 if tty else 30):
+            return
+        last[0] = now
+        line = (
+            f"  {p.files_done}/{p.files_total} files, {human_bytes(p.bytes_done)} of"
+            f" {human_bytes(p.bytes_total)}  {p.current[-60:]}"
+        )
+        err.write(("\r" + line[:120].ljust(120)) if tty else line + "\n")
+        err.flush()
+
+    return show
+
+
+def cmd_sync(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO) -> int:
+    if not args.yes and not inp.isatty():
+        err.write("Not running in a terminal, so I can't ask before changing drives. Add --yes to go ahead.\n")
+        return EXIT_USAGE
+    prep = prepare(args, uuid_lookup, out, err, inp)
+    if isinstance(prep, int):
+        return prep
+    drives = {d.name: d for d in prep.scanned.backups}
+    code = EXIT_OK
+    try:
+        for plan in prep.plans:
+            print_plan(plan, args.details, out, dry_run=False)
+            todo = [a for a in plan.actions if a.kind in APPLIED_KINDS]
+            if plan.of("move") or plan.of("trash"):
+                out.write(
+                    "\n  Note: moves and trash are listed but not carried out yet; this version only copies and updates.\n"
+                )
+            if not todo:
+                out.write("  Nothing to copy or update on this backup.\n")
+                continue
+            if not plan.fits:
+                out.write(f"  Skipping {plan.backup_name}: not enough free space.\n")
+                code = EXIT_USAGE
+                continue
+            if plan.mass_change and not args.allow_mass_change:
+                if args.yes or not confirm(
+                    "\n  This changes more than 10% of the files on this backup. Type yes to continue: ",
+                    out, inp, expect="yes",
+                ):
+                    out.write(f"  Skipped {plan.backup_name}. Use --allow-mass-change if this is expected.\n")
+                    code = EXIT_USAGE
+                    continue
+            if not args.yes and not confirm(
+                f"\nCopy and update {len(todo)} files ({human_bytes(plan.bytes_needed)}) on"
+                f" {plan.backup_name}? [y/N] ",
+                out, inp,
+            ):
+                out.write(f"  Skipped {plan.backup_name}. Nothing was changed.\n")
+                continue
+
+            err.write(f"Writing to {plan.backup_name} (Ctrl-C pauses; finished files are kept)\n")
+            try:
+                result = apply_plan(prep.catalog, prep.scanned, drives[plan.backup_name], plan, progress_printer(err))
+            except Paused as p:
+                done = p.args[0].done if p.args else 0
+                err.write(
+                    f"\nPaused after {done} files. Nothing is half-written. Run drivesync sync again to resume.\n"
+                )
+                return EXIT_PAUSED
+            except DriveGone:
+                err.write(
+                    "\nA drive was disconnected. Files finished before that are safe."
+                    " Reconnect it and run drivesync sync again to resume.\n"
+                )
+                return EXIT_PAUSED
+            if err.isatty():
+                err.write("\n")
+            out.write(
+                f"\n{plan.backup_name}: copied {result.copied}, updated {result.updated}"
+                f" ({human_bytes(result.bytes_written)}), every copy verified by checksum.\n"
+            )
+            if result.skipped:
+                code = EXIT_USAGE
+                out.write(f"  {len(result.skipped)} files were skipped:\n")
+                for path, reason in result.skipped[:DETAIL_LIMIT] if not args.details else result.skipped:
+                    out.write(f"    {path}  ({reason})\n")
+                if len(result.skipped) > DETAIL_LIMIT and not args.details:
+                    out.write(f"    ... and {len(result.skipped) - DETAIL_LIMIT} more (use --details)\n")
+    finally:
+        prep.catalog.close()
+    return code
 
 
 def cmd_set_primary(args: argparse.Namespace, uuid_lookup: UuidLookup, out: TextIO, err: TextIO) -> int:
@@ -268,6 +392,17 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("backups", nargs="*", help="Backup drive names (default: every connected backup)")
     pp.add_argument("--mode", choices=[QUICK, CHECKSUM], help="Skip the question and use this mode")
     pp.add_argument("--details", action="store_true", help="List every file, not just the first few")
+    sy = sub.add_parser(
+        "sync",
+        help="Show the plan, ask, then copy new and changed files to each backup (verified, pausable).",
+    )
+    sy.add_argument("backups", nargs="*", help="Backup drive names (default: every connected backup)")
+    sy.add_argument("--mode", choices=[QUICK, CHECKSUM], help="Skip the question and use this mode")
+    sy.add_argument("--details", action="store_true", help="List every file, not just the first few")
+    sy.add_argument("--yes", action="store_true", help="Don't ask before writing")
+    sy.add_argument(
+        "--allow-mass-change", action="store_true", help="Go ahead even if over 10%% of a backup's files change"
+    )
     sp = sub.add_parser("set-primary", help="Remember which connected drive is the primary.")
     sp.add_argument("path", help="The primary drive, for example /Volumes/Main")
     return parser
@@ -285,6 +420,8 @@ def main(
         args.catalog = args.config.parent / "catalog.db"
     if args.command == "plan":
         return cmd_plan(args, uuid_lookup, out, err, inp)
+    if args.command == "sync":
+        return cmd_sync(args, uuid_lookup, out, err, inp)
     if args.command == "set-primary":
         return cmd_set_primary(args, uuid_lookup, out, err)
     return cmd_status(args, uuid_lookup, out, err)

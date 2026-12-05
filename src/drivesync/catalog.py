@@ -116,5 +116,20 @@ class Catalog:
         )
         row.hash, row.hash_size, row.hash_mtime_ns = digest, row.size, row.mtime_ns
 
+    def record_file(self, drive_uuid: str, row: FileRow, digest: Optional[str]) -> None:
+        """Store one file just written by a sync, with its checksum."""
+        self.db.execute(
+            "INSERT INTO files (drive_uuid, key, rel_path, size, mtime_ns, hash, hash_size,"
+            " hash_mtime_ns, seen_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)"
+            " ON CONFLICT(drive_uuid, key) DO UPDATE SET rel_path = excluded.rel_path,"
+            "  size = excluded.size, mtime_ns = excluded.mtime_ns, hash = excluded.hash,"
+            "  hash_size = excluded.hash_size, hash_mtime_ns = excluded.hash_mtime_ns,"
+            "  seen_at = excluded.seen_at, deleted_at = NULL",
+            (
+                drive_uuid, row.key, row.rel_path, row.size, row.mtime_ns,
+                digest, row.size if digest else None, row.mtime_ns if digest else None, now_iso(),
+            ),
+        )
+
     def commit(self) -> None:
         self.db.commit()
