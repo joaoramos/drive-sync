@@ -27,6 +27,8 @@ MTIME_TOLERANCE_NS = 2_000_000_000
 # A plan that would update or trash more than this share of a backup's files
 # is flagged, in case the wrong drive or a half-empty primary is connected.
 MASS_CHANGE_SHARE = 0.10
+# ...but small batches are never flagged, so a nearly empty backup can be filled.
+MASS_CHANGE_MIN_FILES = 20
 
 
 @dataclass
@@ -79,7 +81,7 @@ class Plan:
         if not self.backup_file_count:
             return False
         changed = len(self.of("update")) + len(self.of("trash"))
-        return changed / self.backup_file_count > MASS_CHANGE_SHARE
+        return changed >= MASS_CHANGE_MIN_FILES and changed / self.backup_file_count > MASS_CHANGE_SHARE
 
 
 def _same_time(a: FileRow, b: FileRow) -> bool:

@@ -162,11 +162,11 @@ def test_folder_name_case_differs(env):
 
 def test_space_and_mass_change_flags(env):
     tmp, volumes, primary, backup = env
-    for i in range(10):
+    for i in range(25):
         put(primary, f"Docs/{i}.txt", f"new content {i}")
         put(backup, f"Docs/{i}.txt", "old")
     plan = plan_for(volumes, tmp / "c.db")
-    assert len(plan.of("update")) == 10
+    assert len(plan.of("update")) == 25
     assert plan.mass_change is True
     plan.free_bytes = 10
     assert plan.fits is False

@@ -8,8 +8,9 @@ Runs on macOS. The primary drive is never written to.
 
 ## Status
 
-Milestone 2, read-only. The tool checks the connected drives, maps root folders, keeps a file
-index, and shows a dry-run plan. Copying is not built yet.
+Milestone 3. The tool checks the connected drives, maps root folders, keeps a file index, shows
+a dry-run plan, and copies new and changed files to backups. Moves and deletions (trash) are
+shown in the plan but not carried out yet.
 
 ## Install
 
@@ -68,6 +69,29 @@ Each backup's plan sorts files into these groups:
 On the first run the tool has no history yet, so a file that is only on a backup counts as a
 conflict, never as a deletion. The plan also checks free space. It warns when more than 10% of a
 backup's files would be updated or trashed, in case the wrong drive is connected.
+
+## Sync
+
+```sh
+drivesync sync              # every connected backup, one at a time
+drivesync sync Old2TB       # one backup
+```
+
+`sync` scans, asks quick or checksum like `plan`, then shows each backup's plan and asks
+before writing. It copies files that are new on the primary and updates files that changed.
+Conflicts are never touched. Each file is copied the same way:
+
+1. It is written to `.drivesync/tmp/` on the backup.
+2. The tool checks the primary file did not change during the copy.
+3. The copy is read back from the backup and its checksum compared with the original.
+4. The copy gets the original's modified date and is renamed into place.
+
+A pause, crash or unplugged drive never leaves a half-written file in place. Press Ctrl-C to
+pause. Run `drivesync sync` again to resume; finished files are not copied again.
+
+It skips a backup that lacks free space. When at least 20 files and more than 10% of a backup's
+files would change, it asks you to type `yes`; `--allow-mass-change` skips that question. Use
+`--yes` to skip the other confirmations, for example in a script.
 
 The index lives in `~/Library/Application Support/drivesync/catalog.db`.
 
