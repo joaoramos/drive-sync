@@ -8,9 +8,10 @@ Runs on macOS. The primary drive is never written to.
 
 ## Status
 
-Milestone 4. The tool checks the connected drives, maps root folders, keeps a file index, shows
+Milestone 5. The tool checks the connected drives, maps root folders, keeps a file index, shows
 a dry-run plan, and syncs backups: it copies new and changed files, moves renamed or moved files,
-and sends files deleted from the primary to a trash folder that is emptied after 90 days.
+and sends files deleted from the primary to a trash folder that is emptied after 90 days. It can
+also reread a backup to find files that have silently gone bad.
 
 ## Install
 
@@ -103,6 +104,28 @@ files would change, it asks you to type `yes`; `--allow-mass-change` skips that 
 `--yes` to skip the other confirmations, for example in a script.
 
 The index lives in `~/Library/Application Support/drivesync/catalog.db`.
+
+## Verify
+
+```sh
+drivesync verify                    # every connected backup
+drivesync verify Old2TB             # one backup
+drivesync verify Old2TB --repair    # also recopy bad files from the primary
+```
+
+Old drives can lose data without any error, so the size and date stay the same while the
+contents change. `verify` rereads every file in the root folders a backup shares with the
+primary:
+
+- **Files copied by `sync`** are compared with the checksum taken when they were copied.
+- **Files from before the tool** are compared with the primary's copy, if it has the same size.
+- **Files only on the backup**, or a different size from the primary's copy, are not checked.
+  `plan` already reports them.
+
+Before reading, it shows how many files and bytes it will read and an estimated time. Ctrl-C
+pauses, and the next `verify` resumes where it stopped. A bad file is flagged, so the next
+`sync` replaces it from the primary, even in quick mode. `--repair` replaces it straight away,
+using the same verified copy.
 
 ## Tests
 
