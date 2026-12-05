@@ -364,6 +364,100 @@ def cmd_sync(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
     return code
 
 
+def cmd_verify(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextIO) -> int:
+    from drivesync.verify import CORRUPT, plan_verify, repair, run_verify
+
+    if args.repair and not args.yes and not inp.isatty():
+        err.write("Not running in a terminal, so I can't ask before repairing. Add --yes to go ahead.\n")
+        return EXIT_USAGE
+    args.mode = QUICK  # verify reads contents itself; the comparison question does not apply
+    prep = prepare(args, uuid_lookup, out, err, inp)
+    if isinstance(prep, int):
+        return prep
+    code = EXIT_OK
+    try:
+        for backup in prep.scanned.backups:
+            work = plan_verify(prep.catalog, prep.scanned, backup, measure=True)
+            out.write(f"\nVerify {backup.name}\n")
+            last = prep.catalog.last_verified(backup.uuid)
+            out.write(f"  Last full verify: {last[:10] if last else 'never'}\n")
+            if work.already_done:
+                out.write(f"  Resuming: {work.already_done} files were already checked in the unfinished run.\n")
+            if work.not_checkable:
+                out.write(
+                    f"  {work.not_checkable} files have no copy of the same size on the primary to compare with"
+                    " (see drivesync plan).\n"
+                )
+            if not work.jobs:
+                prep.catalog.finish_verify_run(backup.uuid, work.run_started)
+                out.write("  Nothing left to check.\n")
+                continue
+            out.write(
+                f"  To check: {len(work.jobs)} files, reading {human_bytes(work.total_bytes)},"
+                f" {human_duration(work.seconds())}\n"
+            )
+            if not args.yes and inp.isatty():
+                out.write("  Start? [Y/n] ")
+                out.flush()
+                if inp.readline().strip().lower() not in ("", "y", "yes"):
+                    out.write("  Skipped. Run drivesync verify again to start.\n")
+                    continue
+
+            def show(done, total, b_done, b_total, cur, _p=progress_printer(err)):
+                _p(Progress(done, total, b_done, b_total, cur))
+
+            try:
+                result = run_verify(prep.catalog, prep.scanned, work, show)
+            except Paused:
+                err.write("\nPaused. Files checked so far are saved; run drivesync verify again to resume.\n")
+                return EXIT_PAUSED
+            except OSError:
+                err.write("\nA drive was disconnected. Reconnect it and run drivesync verify again to resume.\n")
+                return EXIT_PAUSED
+            if err.isatty():
+                err.write("\n")
+            bad = [p for p, _ in result.problems]
+            out.write(
+                f"  Checked {result.checked} files ({human_bytes(result.bytes_read)} read):"
+                f" {result.checked - len(bad) - len(result.unreadable)} good, {len(bad)} bad,"
+                f" {len(result.unreadable)} unreadable.\n"
+            )
+            for path, verdict in result.problems:
+                why = (
+                    "changed since it was copied, though its size and date did not"
+                    if verdict == CORRUPT
+                    else "different from the primary's copy"
+                )
+                out.write(f"    BAD  {path}  ({why})\n")
+            for path, msg in result.unreadable:
+                out.write(f"    UNREADABLE  {path}  ({msg})\n")
+            if result.unreadable:
+                code = EXIT_USAGE
+            if not bad:
+                continue
+            code = EXIT_USAGE
+            if not args.repair:
+                out.write(f"  Run drivesync verify {backup.name} --repair to recopy them from the primary.\n")
+                continue
+            if not args.yes and not confirm(
+                f"  Recopy {len(bad)} files from the primary to {backup.name}? [y/N] ", out, inp
+            ):
+                continue
+            try:
+                fixed, failed = repair(prep.catalog, prep.scanned, backup, bad)
+            except Paused:
+                err.write("\nPaused. Run drivesync verify again to continue.\n")
+                return EXIT_PAUSED
+            out.write(f"  Repaired {len(fixed)} files, each copy verified by checksum.\n")
+            for path, msg in failed:
+                out.write(f"    NOT REPAIRED  {path}  ({msg})\n")
+            if not failed and not result.unreadable:
+                code = EXIT_OK
+    finally:
+        prep.catalog.close()
+    return code
+
+
 def cmd_set_primary(args: argparse.Namespace, uuid_lookup: UuidLookup, out: TextIO, err: TextIO) -> int:
     target = Path(args.path)
     drives = discover_drives(args.volumes_dir, uuid_lookup)
@@ -425,6 +519,13 @@ def build_parser() -> argparse.ArgumentParser:
     sy.add_argument(
         "--allow-mass-change", action="store_true", help="Go ahead even if over 10%% of a backup's files change"
     )
+    vf = sub.add_parser(
+        "verify",
+        help="Reread backup files and check them against their checksums, to catch silent corruption.",
+    )
+    vf.add_argument("backups", nargs="*", help="Backup drive names (default: every connected backup)")
+    vf.add_argument("--repair", action="store_true", help="Recopy bad files from the primary")
+    vf.add_argument("--yes", action="store_true", help="Don't ask before starting or repairing")
     sp = sub.add_parser("set-primary", help="Remember which connected drive is the primary.")
     sp.add_argument("path", help="The primary drive, for example /Volumes/Main")
     return parser
@@ -442,6 +543,8 @@ def main(
         args.catalog = args.config.parent / "catalog.db"
     if args.command == "plan":
         return cmd_plan(args, uuid_lookup, out, err, inp)
+    if args.command == "verify":
+        return cmd_verify(args, uuid_lookup, out, err, inp)
     if args.command == "sync":
         return cmd_sync(args, uuid_lookup, out, err, inp)
     if args.command == "set-primary":

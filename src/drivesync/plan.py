@@ -166,6 +166,10 @@ def build_plan(
             b = side.backup.get(key)
             if b is None:
                 new[key] = p
+            elif b.bad:
+                plan.actions.append(
+                    Action("update", b.rel_path, p.rel_path, size=p.size, reason="damaged on the backup (found by verify)")
+                )
             elif same_content(p, b, mode):
                 continue
             elif b.mtime_ns > p.mtime_ns + MTIME_TOLERANCE_NS:

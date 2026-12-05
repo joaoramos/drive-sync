@@ -33,11 +33,27 @@ CREATE TABLE IF NOT EXISTS files (
     deleted_at     TEXT,
     PRIMARY KEY (drive_uuid, key)
 );
+CREATE TABLE IF NOT EXISTS verify_runs (
+    drive_uuid   TEXT NOT NULL,
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT
+);
 """
+
+MIGRATIONS = [
+    "ALTER TABLE files ADD COLUMN verified_at TEXT",
+    # set when verify finds the backup copy damaged; cleared when rewritten or verified good
+    "ALTER TABLE files ADD COLUMN bad INTEGER NOT NULL DEFAULT 0",
+]
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def now_precise() -> str:
+    """Microsecond timestamps, for ordering verify runs and checks."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 @dataclass
@@ -50,6 +66,7 @@ class FileRow:
     hash_size: Optional[int] = None
     hash_mtime_ns: Optional[int] = None
     deleted_at: Optional[str] = None
+    bad: int = 0
 
     @property
     def valid_hash(self) -> Optional[str]:
@@ -67,6 +84,11 @@ class Catalog:
         self.db = sqlite3.connect(str(path))
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        for sql in MIGRATIONS:
+            try:
+                self.db.execute(sql)
+            except sqlite3.OperationalError:
+                pass  # already applied
 
     def close(self) -> None:
         self.db.commit()
@@ -75,7 +97,7 @@ class Catalog:
     def load(self, drive_uuid: str, key_prefix: str) -> Dict[str, FileRow]:
         """All rows (current and deleted) under one root folder of a drive."""
         cur = self.db.execute(
-            "SELECT key, rel_path, size, mtime_ns, hash, hash_size, hash_mtime_ns, deleted_at"
+            "SELECT key, rel_path, size, mtime_ns, hash, hash_size, hash_mtime_ns, deleted_at, bad"
             " FROM files WHERE drive_uuid = ? AND (key = ? OR substr(key, 1, ?) = ?)",
             (drive_uuid, key_prefix, len(key_prefix) + 1, key_prefix + "/"),
         )
@@ -124,7 +146,7 @@ class Catalog:
             " ON CONFLICT(drive_uuid, key) DO UPDATE SET rel_path = excluded.rel_path,"
             "  size = excluded.size, mtime_ns = excluded.mtime_ns, hash = excluded.hash,"
             "  hash_size = excluded.hash_size, hash_mtime_ns = excluded.hash_mtime_ns,"
-            "  seen_at = excluded.seen_at, deleted_at = NULL",
+            "  seen_at = excluded.seen_at, deleted_at = NULL, bad = 0",
             (
                 drive_uuid, row.key, row.rel_path, row.size, row.mtime_ns,
                 digest, row.size if digest else None, row.mtime_ns if digest else None, now_iso(),
@@ -136,6 +158,56 @@ class Catalog:
             "UPDATE files SET deleted_at = ? WHERE drive_uuid = ? AND key = ?",
             (now_iso(), drive_uuid, key),
         )
+
+    # --- verification -------------------------------------------------
+
+    def open_verify_run(self, drive_uuid: str) -> str:
+        """Start a verify run, or continue the last one if it never finished.
+
+        Returns the run's start time; files verified since then are skipped.
+        """
+        row = self.db.execute(
+            "SELECT rowid, started_at, finished_at FROM verify_runs WHERE drive_uuid = ?"
+            " ORDER BY rowid DESC LIMIT 1",
+            (drive_uuid,),
+        ).fetchone()
+        if row and row[2] is None:
+            return row[1]
+        started = now_precise()
+        with self.db:
+            self.db.execute("INSERT INTO verify_runs (drive_uuid, started_at) VALUES (?, ?)", (drive_uuid, started))
+        return started
+
+    def finish_verify_run(self, drive_uuid: str, started_at: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE verify_runs SET finished_at = ? WHERE drive_uuid = ? AND started_at = ?",
+                (now_iso(), drive_uuid, started_at),
+            )
+
+    def last_verified(self, drive_uuid: str) -> Optional[str]:
+        row = self.db.execute(
+            "SELECT finished_at FROM verify_runs WHERE drive_uuid = ? AND finished_at IS NOT NULL"
+            " ORDER BY rowid DESC LIMIT 1",
+            (drive_uuid,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def verified_since(self, drive_uuid: str, since: str) -> set:
+        cur = self.db.execute(
+            "SELECT key FROM files WHERE drive_uuid = ? AND verified_at >= ? AND deleted_at IS NULL",
+            (drive_uuid, since),
+        )
+        return {r[0] for r in cur}
+
+    def mark_verified(self, drive_uuid: str, key: str) -> None:
+        self.db.execute(
+            "UPDATE files SET verified_at = ?, bad = 0 WHERE drive_uuid = ? AND key = ?",
+            (now_precise(), drive_uuid, key),
+        )
+
+    def mark_bad(self, drive_uuid: str, key: str) -> None:
+        self.db.execute("UPDATE files SET bad = 1 WHERE drive_uuid = ? AND key = ?", (drive_uuid, key))
 
     def commit(self) -> None:
         self.db.commit()
