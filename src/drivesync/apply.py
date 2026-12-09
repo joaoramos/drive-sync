@@ -279,6 +279,23 @@ def apply_plan(
                 if b_row is None or st is None or (st.st_size, st.st_mtime_ns) != (b_row.size, b_row.mtime_ns):
                     result.skipped.append((a.backup_path, "changed on the backup after the scan"))
                     continue
+                if a.keep_old:
+                    # Keep the backup's own version in the trash before it is replaced.
+                    # A hard link costs no space and no copying; the old bytes stay
+                    # in the trash after the rename below replaces the file.
+                    keep = _free_trash_path(backup.path, today, a.backup_path)
+                    try:
+                        keep.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.link(dst, keep)
+                        except OSError:
+                            shutil.copy2(dst, keep)
+                    except OSError as e:
+                        if not backup.path.exists():
+                            raise DriveGone() from e
+                        result.skipped.append((a.backup_path, f"could not keep its copy in trash: {e.strerror or e}"))
+                        continue
+                    result.trashed += 1
 
             try:
                 digest = copy_verified(

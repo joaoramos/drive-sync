@@ -135,8 +135,7 @@ def print_plan(plan: Plan, details: bool, out: TextIO, dry_run: bool = True) -> 
         ("copy", "Copy (new on the primary)"),
         ("update", "Update (changed on the primary)"),
         ("move", "Move (renamed or moved on the primary)"),
-        ("trash", "Move to trash (deleted from the primary)"),
-        ("conflict", "Conflicts (left alone)"),
+        ("trash", "Move to trash (not on the primary)"),
     ]
     width = max(len(l) for _, l in labels)
     for kind, label in labels:
@@ -167,7 +166,7 @@ def print_plan(plan: Plan, details: bool, out: TextIO, dry_run: bool = True) -> 
         for a in shown:
             if kind == "move":
                 out.write(f"    {a.from_path} -> {a.backup_path}\n")
-            elif kind == "conflict":
+            elif kind == "trash" or (kind == "update" and a.keep_old):
                 out.write(f"    {a.backup_path}  ({a.reason})\n")
             else:
                 out.write(f"    {a.backup_path}\n")

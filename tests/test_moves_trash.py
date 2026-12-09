@@ -108,14 +108,41 @@ def test_rename_detected_in_checksum_mode(env):
     assert not (backup / "Photos/IMG_1.jpg").exists()
 
 
-def test_backup_only_files_are_never_trashed(env):
+def test_backup_only_files_go_to_trash(env):
     base, primary, backup = env
     put(primary, "Photos/a.jpg", "a")
     put(backup, "Photos/mine.jpg", "only on backup")
+    put(backup, "Photos/old/x.jpg", "x")
+    code, out = sync(base)
+    assert "sent 2 to trash" in out
+    assert not (backup / "Photos/mine.jpg").exists()
+    assert not (backup / "Photos/old").exists()
+    assert (trash_today(backup) / "Photos/mine.jpg").read_text() == "only on backup"
+    assert (trash_today(backup) / "Photos/old/x.jpg").read_text() == "x"
+    # The backup's root folder holds exactly what the primary's does.
+    assert sorted(p.name for p in (backup / "Photos").iterdir()) == ["a.jpg"]
+
+
+def test_newer_on_backup_is_replaced_and_kept_in_trash(env):
+    base, primary, backup = env
+    put(primary, "Docs/a.txt", "primary version", mtime=T0)
+    put(backup, "Docs/a.txt", "edited on the backup", mtime=T0 + 3600)
+    code, out = sync(base)
+    assert code == EXIT_OK, out
+    assert "updated 1" in out and "sent 1 to trash" in out
+    assert (backup / "Docs/a.txt").read_text() == "primary version"
+    assert (trash_today(backup) / "Docs/a.txt").read_text() == "edited on the backup"
+    assert (primary / "Docs/a.txt").read_text() == "primary version"
+
+
+def test_hidden_tool_and_system_folders_are_kept(env):
+    base, primary, backup = env
+    put(primary, "Photos/a.jpg", "a")
+    put(backup, "Photos/.DS_Store", "finder")
+    put(backup, ".Spotlight-V100/store", "index")
     sync(base)
-    sync(base)
-    assert (backup / "Photos/mine.jpg").exists()
-    assert not trash_today(backup).exists()
+    assert (backup / "Photos/.DS_Store").exists()
+    assert (backup / ".Spotlight-V100/store").exists()
 
 
 def test_expired_trash_is_emptied(env):

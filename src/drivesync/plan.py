@@ -6,8 +6,12 @@ one bucket:
 - copy      new on the primary
 - update    changed on the primary
 - move      renamed or moved on the primary; moved on the backup instead of recopied
-- trash     deleted from the primary; the backup copy goes to the drive's trash
-- conflict  newer on the backup, or only ever on the backup; left alone
+- trash     not on the primary (deleted there, or only ever on the backup);
+            moved to the backup's trash folder, emptied after 90 days
+
+Backups are an exact copy of the primary's root folders. A file that is newer
+on the backup is still replaced by the primary's version, but its old copy is
+kept in the trash first (`keep_old`), so nothing is lost for 90 days.
 """
 
 from __future__ import annotations
@@ -33,12 +37,13 @@ MASS_CHANGE_MIN_FILES = 20
 
 @dataclass
 class Action:
-    kind: str  # copy | update | move | trash | conflict
+    kind: str  # copy | update | move | trash
     backup_path: str  # path on the backup (destination for copy/update/move)
     primary_path: Optional[str] = None
     from_path: Optional[str] = None  # for move: the current path on the backup
     size: int = 0
     reason: str = ""
+    keep_old: bool = False  # update: put the backup's current copy in the trash first
 
 
 @dataclass
@@ -173,7 +178,12 @@ def build_plan(
             elif same_content(p, b, mode):
                 continue
             elif b.mtime_ns > p.mtime_ns + MTIME_TOLERANCE_NS:
-                plan.actions.append(Action("conflict", b.rel_path, p.rel_path, size=b.size, reason="newer on the backup"))
+                plan.actions.append(
+                    Action(
+                        "update", b.rel_path, p.rel_path, size=p.size,
+                        reason="newer on the backup; its copy goes to trash", keep_old=True,
+                    )
+                )
             else:
                 plan.actions.append(Action("update", b.rel_path, p.rel_path, size=p.size, reason="changed on the primary"))
 
@@ -203,7 +213,7 @@ def build_plan(
             elif key in side.primary:  # known to the catalog, now deleted
                 plan.actions.append(Action("trash", b.rel_path, size=b.size, reason="deleted from the primary"))
             else:
-                plan.actions.append(Action("conflict", b.rel_path, size=b.size, reason="only on the backup"))
+                plan.actions.append(Action("trash", b.rel_path, size=b.size, reason="not on the primary"))
 
         for key, p in sorted(new.items()):
             plan.actions.append(

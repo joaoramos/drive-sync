@@ -73,13 +73,14 @@ Each backup's plan sorts files into these groups:
 | Group | Meaning |
 | --- | --- |
 | Copy | New on the primary |
-| Update | Changed on the primary |
+| Update | Changed on the primary, or newer on the backup. The primary's version always wins; a newer backup copy is kept in trash first. |
 | Move | Moved on the primary. Quick mode detects moves by the same name, size and date; checksum mode also detects renames. |
-| Move to trash | Deleted from the primary since the tool last saw it |
-| Conflict | Newer on the backup, or only ever on the backup. Left alone. |
+| Move to trash | Not on the primary: deleted there, or only ever on the backup |
 
-On the first run the tool has no history yet, so a file that is only on a backup counts as a
-conflict, never as a deletion. The plan also checks free space. It warns when more than 10% of a
+Each root folder on a backup ends up an exact copy of the same folder on the primary. Nothing is
+deleted outright: anything removed or replaced goes to the backup's trash first. Hidden system
+files (`.DS_Store`, `.Spotlight-V100` and the like) and root folders the primary doesn't have are
+left alone. The plan also checks free space. It warns when more than 10% of a
 backup's files would be updated or trashed, in case the wrong drive is connected.
 
 ## Sync
@@ -94,13 +95,13 @@ before writing. In this order, it:
 
 1. Moves files that were moved or renamed on the primary (a rename on the backup, no copying).
 2. Copies files that are new on the primary and updates files that changed.
-3. Moves files deleted from the primary into `.drivesync/trash/<date>/` on the backup, keeping
-   their folder layout. Folders left empty are removed.
+3. Moves files that are not on the primary into `.drivesync/trash/<date>/` on the backup,
+   keeping their folder layout. Folders left empty are removed.
 4. Empties trash folders older than 90 days. This is the only permanent deletion, and the plan
    shows it before you confirm.
 
-Conflicts and files that only ever existed on a backup are never touched. A file is only sent to
-trash if the tool saw it on the primary before. Each file is copied the same way:
+When a backup's copy is newer than the primary's, the backup's copy is kept in that same trash
+folder before the primary's version replaces it. Each file is copied the same way:
 
 1. It is written to `.drivesync/tmp/` on the backup.
 2. The tool checks the primary file did not change during the copy.
