@@ -54,6 +54,7 @@ class FolderSide:
     backup_name: str
     primary: Dict[str, FileRow]  # current and deleted rows, by key
     backup: Dict[str, FileRow]  # current rows, by key
+    unmatched: bool = False  # a backup root folder the primary does not have
 
 
 @dataclass
@@ -63,6 +64,7 @@ class Plan:
     actions: List[Action] = field(default_factory=list)
     backup_file_count: int = 0
     free_bytes: int = 0
+    trash_roots: List[str] = field(default_factory=list)  # whole root folders going to trash
 
     def of(self, kind: str) -> List[Action]:
         return [a for a in self.actions if a.kind == kind]
@@ -165,6 +167,11 @@ def build_plan(
     for side in sides:
         p_cur = _current(side.primary)
         plan.backup_file_count += len(side.backup)
+        if side.unmatched:
+            plan.trash_roots.append(side.backup_name)
+            for key, b in sorted(side.backup.items()):
+                plan.actions.append(Action("trash", b.rel_path, size=b.size, reason="root folder not on the primary"))
+            continue
         new: Dict[str, FileRow] = {}
 
         for key, p in sorted(p_cur.items()):

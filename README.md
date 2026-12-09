@@ -79,8 +79,10 @@ Each backup's plan sorts files into these groups:
 
 Each root folder on a backup ends up an exact copy of the same folder on the primary. Nothing is
 deleted outright: anything removed or replaced goes to the backup's trash first. Hidden system
-files (`.DS_Store`, `.Spotlight-V100` and the like) and root folders the primary doesn't have are
-left alone. The plan also checks free space. It warns when more than 10% of a
+files (`.DS_Store`, `.Spotlight-V100` and the like) are left alone. Root folders on a backup that
+the primary doesn't have go to the trash whole, so renaming a root folder on the primary sends the
+old one to trash on every backup that has it. A drive that shares no root folder with the primary
+is never touched. The plan also checks free space. It warns when more than 10% of a
 backup's files would be updated or trashed, in case the wrong drive is connected.
 
 ## Sync

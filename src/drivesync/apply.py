@@ -134,6 +134,25 @@ def _prune_empty_dirs(backup_root: Path, rel_path: str) -> None:
         parts.pop()
 
 
+def _remove_if_empty_tree(folder: Path) -> None:
+    """Remove a folder whose files have all gone to trash (empty sub-folders
+    and Finder's .DS_Store files included). Leaves it if anything else remains."""
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(folder, topdown=False):
+        d = Path(dirpath)
+        for f in filenames:
+            if f == ".DS_Store":
+                try:
+                    (d / f).unlink()
+                except OSError:
+                    pass
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass  # not empty: something was skipped, so leave it
+
+
 def _free_trash_path(backup_root: Path, day: date, rel_path: str) -> Path:
     dst = backup_root / TRASH_DIR / day.isoformat() / rel_path
     n = 2
@@ -328,6 +347,8 @@ def apply_plan(
                 result.copied += 1
             else:
                 result.updated += 1
+        for root in plan.trash_roots:
+            _remove_if_empty_tree(backup.path / root)
         if purge and purge.folders:
             purge_trash(backup, purge)
             result.purged_files, result.purged_bytes = purge.files, purge.bytes

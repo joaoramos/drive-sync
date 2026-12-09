@@ -188,3 +188,40 @@ def test_primary_never_changes(env):
     after = sorted((p.relative_to(primary), p.stat().st_mtime_ns) for p in primary.rglob("*"))
     assert before == after
     assert not (primary / ".drivesync").exists()
+
+
+def test_root_folders_not_on_primary_go_to_trash(env):
+    base, primary, backup = env
+    put(primary, "Photos/a.jpg", "a")
+    put(backup, "Old Stuff/deep/x.txt", "x")
+    put(backup, "Old Stuff/.DS_Store", "finder")
+    (backup / "Empty Folder" / "sub").mkdir(parents=True)
+
+    out = io.StringIO()
+    main(base + ["plan"], uuid_lookup=fake_uuid, out=out, err=io.StringIO(), inp=io.StringIO())
+    text = out.getvalue()
+    # The fixture's backup also has an empty Docs folder the primary lacks.
+    assert "going to trash whole: Docs, Empty Folder, Old Stuff" in text
+    assert "Old Stuff/deep/x.txt  (root folder not on the primary)" in text
+    assert (backup / "Old Stuff/deep/x.txt").exists()  # plan changes nothing
+
+    code, out_text = sync(base)
+    assert code == EXIT_OK, out_text
+    assert not (backup / "Old Stuff").exists()
+    assert not (backup / "Empty Folder").exists()
+    assert (trash_today(backup) / "Old Stuff/deep/x.txt").read_text() == "x"
+    # Only the primary's root folders (plus the tool's own folder) remain.
+    assert sorted(p.name for p in backup.iterdir()) == [".drivesync", "Photos"]
+
+
+def test_drive_sharing_no_folder_with_primary_is_untouched(tmp_path):
+    volumes = tmp_path / "Volumes"
+    primary = volumes / "Main"
+    other = volumes / "Camera Card"
+    put(primary, "Photos/a.jpg", "a")
+    put(other, "DCIM/img.jpg", "photo")
+    base = ["--volumes-dir", str(volumes), "--config", str(tmp_path / "config.json")]
+    main(base + ["set-primary", str(primary)], uuid_lookup=fake_uuid, out=io.StringIO())
+    code, text = sync(base)
+    assert (other / "DCIM/img.jpg").exists()
+    assert not (other / ".drivesync").exists()
