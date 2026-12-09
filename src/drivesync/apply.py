@@ -134,6 +134,25 @@ def _prune_empty_dirs(backup_root: Path, rel_path: str) -> None:
         parts.pop()
 
 
+def _remove_if_empty_tree(folder: Path) -> None:
+    """Remove a folder whose files have all gone to trash (empty sub-folders
+    and Finder's .DS_Store files included). Leaves it if anything else remains."""
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(folder, topdown=False):
+        d = Path(dirpath)
+        for f in filenames:
+            if f == ".DS_Store":
+                try:
+                    (d / f).unlink()
+                except OSError:
+                    pass
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass  # not empty: something was skipped, so leave it
+
+
 def _free_trash_path(backup_root: Path, day: date, rel_path: str) -> Path:
     dst = backup_root / TRASH_DIR / day.isoformat() / rel_path
     n = 2
@@ -279,6 +298,23 @@ def apply_plan(
                 if b_row is None or st is None or (st.st_size, st.st_mtime_ns) != (b_row.size, b_row.mtime_ns):
                     result.skipped.append((a.backup_path, "changed on the backup after the scan"))
                     continue
+                if a.keep_old:
+                    # Keep the backup's own version in the trash before it is replaced.
+                    # A hard link costs no space and no copying; the old bytes stay
+                    # in the trash after the rename below replaces the file.
+                    keep = _free_trash_path(backup.path, today, a.backup_path)
+                    try:
+                        keep.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.link(dst, keep)
+                        except OSError:
+                            shutil.copy2(dst, keep)
+                    except OSError as e:
+                        if not backup.path.exists():
+                            raise DriveGone() from e
+                        result.skipped.append((a.backup_path, f"could not keep its copy in trash: {e.strerror or e}"))
+                        continue
+                    result.trashed += 1
 
             try:
                 digest = copy_verified(
@@ -311,6 +347,8 @@ def apply_plan(
                 result.copied += 1
             else:
                 result.updated += 1
+        for root in plan.trash_roots:
+            _remove_if_empty_tree(backup.path / root)
         if purge and purge.folders:
             purge_trash(backup, purge)
             result.purged_files, result.purged_bytes = purge.files, purge.bytes

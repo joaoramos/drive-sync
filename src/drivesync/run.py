@@ -115,6 +115,20 @@ def scan(
                         backup=current,
                     )
                 )
+        # Root folders on this backup that the primary does not have. Only on
+        # drives that share at least one folder with the primary, so a drive
+        # that is not a backup at all is never touched.
+        if sides:
+            for bf in fmap.unmatched:
+                if bf.drive is not drive:
+                    continue
+                say(f"Scanning {drive.name}/{bf.name} (not on the primary)")
+                rows = scan_folder(drive.path, bf.name)
+                catalog.record_scan(b_uuid, name_key(bf.name), rows)
+                current = {
+                    k: r for k, r in catalog.load(b_uuid, name_key(bf.name)).items() if r.deleted_at is None
+                }
+                sides.append(FolderSide(bf.name, bf.name, {}, current, unmatched=True))
         out.sides[drive.name] = sides
     out.seconds = time.monotonic() - start
     return out

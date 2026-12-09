@@ -135,8 +135,7 @@ def print_plan(plan: Plan, details: bool, out: TextIO, dry_run: bool = True) -> 
         ("copy", "Copy (new on the primary)"),
         ("update", "Update (changed on the primary)"),
         ("move", "Move (renamed or moved on the primary)"),
-        ("trash", "Move to trash (deleted from the primary)"),
-        ("conflict", "Conflicts (left alone)"),
+        ("trash", "Move to trash (not on the primary)"),
     ]
     width = max(len(l) for _, l in labels)
     for kind, label in labels:
@@ -145,8 +144,13 @@ def print_plan(plan: Plan, details: bool, out: TextIO, dry_run: bool = True) -> 
         size_txt = f"  {human_bytes(size)}" if kind in ("copy", "update", "trash") and acts else ""
         noun = "file " if len(acts) == 1 else "files"
         out.write(f"  {label.ljust(width)}  {len(acts):>7} {noun}{size_txt}\n")
+    if plan.trash_roots:
+        out.write(
+            "  Root folders not on the primary, going to trash whole: " + ", ".join(plan.trash_roots) + "\n"
+        )
     if not plan.actions:
-        out.write("  Already in sync.\n")
+        if not plan.trash_roots:
+            out.write("  Already in sync.\n")
         return
     out.write(
         f"  Space: {human_bytes(plan.free_bytes)} free, sync needs {human_bytes(plan.bytes_needed)}"
@@ -167,7 +171,7 @@ def print_plan(plan: Plan, details: bool, out: TextIO, dry_run: bool = True) -> 
         for a in shown:
             if kind == "move":
                 out.write(f"    {a.from_path} -> {a.backup_path}\n")
-            elif kind == "conflict":
+            elif kind == "trash" or (kind == "update" and a.keep_old):
                 out.write(f"    {a.backup_path}  ({a.reason})\n")
             else:
                 out.write(f"    {a.backup_path}\n")
@@ -294,7 +298,7 @@ def cmd_sync(args, uuid_lookup: UuidLookup, out: TextIO, err: TextIO, inp: TextI
             todo = [a for a in plan.actions if a.kind in APPLIED_KINDS]
             expired = expired_trash(drives[plan.backup_name])
             print_expired(expired, out)
-            if not todo and not expired.folders:
+            if not todo and not expired.folders and not plan.trash_roots:
                 out.write("  Nothing to change on this backup.\n")
                 continue
             if todo and not plan.fits:

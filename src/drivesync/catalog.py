@@ -6,8 +6,8 @@ checksum was taken at. A checksum is reused only while both still match, so
 unchanged files are never reread.
 
 Rows for files that disappear are kept with `deleted_at` set. That history is
-how the planner tells "deleted on the primary" (move the backup copy to trash)
-from "only ever existed on the backup" (a conflict, left alone).
+how the plan tells "deleted from the primary" from "only ever on the backup"
+in its report; both end up in the backup's trash.
 """
 
 from __future__ import annotations

@@ -99,14 +99,18 @@ def test_needs_yes_without_a_terminal(env):
     assert (backup / "Photos/new.jpg").exists()
 
 
-def test_conflicts_and_backup_only_files_left_alone(env):
+def test_backup_ends_up_identical_to_primary(env):
     base, primary, backup = env
     put(primary, "Docs/a.txt", "old", mtime=T0)
     put(backup, "Docs/a.txt", "edited on backup", mtime=T0 + 3600)
     put(backup, "Docs/mine.txt", "only here")
+    put(primary, "Docs/new.txt", "new")
     sync(base, "--yes")
-    assert (backup / "Docs/a.txt").read_text() == "edited on backup"
-    assert (backup / "Docs/mine.txt").read_text() == "only here"
+    files = lambda root: sorted(
+        str(p.relative_to(root)) for p in (root / "Docs").rglob("*") if p.is_file()
+    )
+    assert files(backup) == files(primary) == ["Docs/a.txt", "Docs/new.txt"]
+    assert (backup / "Docs/a.txt").read_text() == "old"
 
 
 def test_pause_and_resume(env, monkeypatch):

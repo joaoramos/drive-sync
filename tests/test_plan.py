@@ -71,9 +71,9 @@ def test_first_run_buckets(env):
     plan = plan_for(volumes, tmp / "c.db")
     assert paths(plan, "copy") == ["Photos/new.jpg"]
     assert paths(plan, "update") == ["Photos/changed.jpg"]
-    # never seen on the primary, so it is a conflict, not a deletion
-    assert paths(plan, "conflict") == ["Photos/stray.jpg"]
-    assert paths(plan, "trash") == []
+    # never on the primary: still trashed, so the backup matches the primary
+    assert paths(plan, "trash") == ["Photos/stray.jpg"]
+    assert plan.of("trash")[0].reason == "not on the primary"
     assert all("Music" not in a.backup_path for a in plan.actions)
 
 
@@ -86,7 +86,7 @@ def test_deleted_on_primary_goes_to_trash(env):
     gone.unlink()
     plan = plan_for(volumes, tmp / "c.db")
     assert paths(plan, "trash") == ["Photos/old.jpg"]
-    assert paths(plan, "conflict") == []
+    assert plan.of("trash")[0].reason == "deleted from the primary"
 
 
 def test_moved_on_primary_is_a_move(env):
@@ -116,16 +116,16 @@ def test_same_size_and_date_but_different_files_are_not_moves(env):
     plan = plan_for(volumes, tmp / "c.db", CHECKSUM)
     assert paths(plan, "move") == []
     assert paths(plan, "copy") == ["Photos/a.jpg"]
-    assert paths(plan, "conflict") == ["Photos/b.jpg"]
+    assert paths(plan, "trash") == ["Photos/b.jpg"]
 
 
-def test_newer_on_backup_is_a_conflict(env):
+def test_newer_on_backup_is_replaced_keeping_old_copy(env):
     tmp, volumes, primary, backup = env
     put(primary, "Docs/a.txt", "v1", mtime=T0)
     put(backup, "Docs/a.txt", "v2 edited", mtime=T0 + 3600)
     plan = plan_for(volumes, tmp / "c.db")
-    assert paths(plan, "conflict") == ["Docs/a.txt"]
-    assert plan.of("conflict")[0].reason == "newer on the backup"
+    assert paths(plan, "update") == ["Docs/a.txt"]
+    assert plan.of("update")[0].keep_old is True
 
 
 def test_checksum_mode_catches_same_size_same_date_change(env):
@@ -222,7 +222,7 @@ def test_cli_plan_dry_run(env):
     assert code == EXIT_OK
     assert "Backup Old  (quick mode, dry run: nothing was changed)" in text
     assert "Photos/new.jpg" in text
-    assert "Photos/stray.jpg  (only on the backup)" in text
+    assert "Photos/stray.jpg  (not on the primary)" in text
     assert not (backup / "Photos" / "new.jpg").exists()
 
 
